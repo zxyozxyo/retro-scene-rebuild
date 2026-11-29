@@ -9446,8 +9446,18 @@ class RsrToolAPI:
             stored_only = all(int(f.get("method", 0) or 0) == 0 for f in meta)
             biggest = max((f.get("size") or 0) for f in meta)
             packed_total = sum(sz for _v, _o, sz in prefix.values())
-            if (not stored_only and packed_total > 4 * PROBE_MIN_BYTES
-                    and biggest):
+            # Any STORED file in a compressed set rules the probe out too, not
+            # only an all-stored set. rar stores a file on its own when
+            # compressing it does not pay -- a Wii WAD (encrypted) next to a
+            # -m3 nfo -- and that verdict is taken over the WHOLE file. The
+            # probe cuts the output into volumes, so rar judges a slice
+            # instead, finds it compresses a little, and writes compressed
+            # bytes where the original has stored ones: every combo
+            # "diverges" and the release walls (F-Zero X VC, Nintendo Channel,
+            # both swept to exhaustion 2026-11-22 while plain rar 3.71 -m3
+            # rebuilds them byte for byte).
+            if (not stored_only and not prefix.stored
+                    and packed_total > 4 * PROBE_MIN_BYTES and biggest):
                 probe_vol = max(PROBE_MIN_BYTES, packed_total // 8)
                 self._log(f"    single volume: probing on the first "
                           f"{probe_vol / (1 << 20):,.0f} MB of "
