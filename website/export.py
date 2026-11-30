@@ -103,8 +103,23 @@ def withheld_reasons(z: zipfile.ZipFile, man: dict, rsr_sha256: str | None = Non
         for blob in (f"{top}/{k}/preflate.bin", f"{top}/{k}/skeleton.bin"):
             if blob in names and names[blob].file_size > RECON_MIN and names[blob].file_size > packed * RECON_RATIO:
                 why.add("zip reconstruction data as large as the packed files")
+    # A splice set whose index carries no stream patch is the original's own
+    # header bytes (literal runs: headers, comments, recovery records, never
+    # a packed stream -- those are references into the replay) plus where each
+    # stream run goes. Nothing in it is file data.
+    clean_splice = set()
+    for n in names:
+        if n.startswith("splice/") and n.endswith("_index.json"):
+            try:
+                idx = json.loads(z.read(n))
+            except ValueError:
+                continue
+            if not idx.get("patches"):
+                clean_splice.add(n.split("/")[1].split("_")[0])
     for n in names:
         if is_meta(n):
+            continue
+        if n.startswith("splice/") and n.split("/")[1].split("_")[0] in clean_splice:
             continue
         # RAR authenticity verification: the group's registered-RAR signature
         # block (~220 B per volume) and its end marker. No file data; allowed

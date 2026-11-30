@@ -4820,6 +4820,60 @@ def diff_shape(produced: bytes, original: bytes) -> str:
             + (f" ({lb - la:+,} B of length)" if la != lb else ""))
 
 
+def delta_ranges(patch: bytes) -> list[tuple[int, int]]:
+    """[(start, end)] of the ORIGINAL a patch writes; a removal is (p, p)."""
+    r = []
+    if patch.startswith(DELTA3_MAGIC):
+        i = len(DELTA3_MAGIC)
+        n = int.from_bytes(patch[i:i + 4], "little")
+        i += 4
+        pos = out = 0
+        for _ in range(n):
+            at = int.from_bytes(patch[i:i + 8], "little")
+            dl = int.from_bytes(patch[i + 8:i + 12], "little")
+            il = int.from_bytes(patch[i + 12:i + 16], "little")
+            i += 16 + il
+            out += at - pos
+            r.append((out, out + il))
+            out += il
+            pos = at + dl
+        return r
+    if patch.startswith(DELTA2_MAGIC):
+        i = len(DELTA2_MAGIC)
+        p = int.from_bytes(patch[i:i + 8], "little")
+        ln = int.from_bytes(patch[i + 16:i + 20], "little")
+        return [(p, p + ln)]
+    i = 0
+    while i + 12 <= len(patch):
+        off = int.from_bytes(patch[i:i + 8], "little")
+        ln = int.from_bytes(patch[i + 8:i + 12], "little")
+        i += 12 + ln
+        r.append((off, off + ln))
+    return r
+
+
+def _deltas_touch_streams(vols, volmeta, deltas) -> bool:
+    """Does any per-volume delta write inside packed file data?"""
+    try:
+        ob = packed_blocks(Path(vols[0]))
+    except Exception:
+        return False
+    runs: dict[str, list] = {}
+    for blocks in ob.values():
+        for vol, off, size in blocks:
+            runs.setdefault(Path(vol).name.lower(), []).append((off, off + size))
+    for vm in volmeta:
+        key = vm.get("delta")
+        if not key or key not in deltas or key.endswith("_joined.bin"):
+            continue
+        mine = runs.get(vm["name"].lower(), [])
+        for a, e in delta_ranges(deltas[key]):
+            for s, t in mine:
+                if (a < t and s < e) or (a == e and s < a < t):
+                    return True
+    return False
+
+
 def apply_delta(produced: bytes, patch: bytes) -> bytes:
     if patch.startswith(DELTA3_MAGIC):
         out = bytearray()
@@ -14989,6 +15043,36 @@ class RsrToolAPI:
             if got:
                 return "delta", got[0], got[1]
             return "none", volmeta, {}
+        if (verdict == "delta" and st["format"] == "RAR4"
+                and not st["byte_split"]
+                and sum(len(x) for x in deltas.values()) > 4096
+                and _deltas_touch_streams(vols, volmeta, deltas)):
+            # A delta that writes into the packed data is usually no stream
+            # difference at all: the replay's headers are a few bytes shorter
+            # (Hajime_no_Ippo_Revolution_JPN_Wii-DMZ: 57 B where rar 3.60 of
+            # the group wrote 61), so every volume after the first splits 4 B
+            # further along and its patch carries the shifted stream bytes --
+            # 15.6 KB of compressed data over 89 volumes. The original's
+            # header bytes + the replay's streams rebuild the same volumes
+            # with no stream byte carried; taken only when no stream differs.
+            try:
+                big = sum(Path(v).stat().st_size for v in vols) >= self.HEAVY_SPLICE_BYTES
+            except OSError:
+                big = False
+            if big:
+                while not RsrToolAPI._heavy_gate.acquire(timeout=30):
+                    if self._stop.is_set():
+                        return verdict, volmeta, deltas
+            try:
+                got = self._splice_attempt(produced, vols, st, si, recipe)
+            finally:
+                if big:
+                    RsrToolAPI._heavy_gate.release()
+            if got and not any("_stream" in k for k in got[1]):
+                self._log("    the delta only carried a header-size shift — "
+                          "kept as the original's headers + the replay's "
+                          "streams instead (no packed data carried).", "ok")
+                return "delta", got[0], got[1]
         if verdict == "delta" and recipe.get("rr_pct"):
             # Cover the record's clock window from the BLOCK LAYOUT first. It
             # needs no second replay and no sibling to compare against, so it
