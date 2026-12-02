@@ -9884,6 +9884,20 @@ class RsrToolAPI:
         # build sets that bit on a volume it continues from, so judging on it
         # rejected every combo -- 51 of DBGT-AHU's 64 -- before a stream was
         # compared. It is one header bit; the verify carries it as a delta.
+        # REV space reserved but NO data CRC (0x400d / 0x400c, 16 B): every
+        # build that reserves REV space also writes the volume's data CRC
+        # (0x400f, 20 B), so no build in the pack writes this end block and
+        # judging on it rejects every combo before a stream is compared. The
+        # eight [NUKED] 2009-05 Wii-CLiiCHE stored sets end this way (Up.USA:
+        # 5,432 combos, all "the end block did not match"). Judge the streams
+        # only; the verify carries the original's headers.
+        if (isinstance(want_end, tuple) and want_end[0] & 4
+                and not want_end[0] & 2):
+            self._log(f"    the end block (flags 0x{want_end[0]:04x}, "
+                      f"{want_end[1]} B) reserves REV space without the data "
+                      "CRC every build writes with it — not judging on it; "
+                      "the original's headers travel with the .rsr.", "dim")
+            want_end = END_UNKNOWN
         if (len(vols) > 1 and isinstance(want_end, tuple)
                 and not want_end[0] & 1):
             want_end = (want_end[0] | 1, want_end[1])
@@ -9909,6 +9923,41 @@ class RsrToolAPI:
         if want_end != END_UNKNOWN and signed_by is not None:
             want_end = END_UNKNOWN
         want_ext = header_exttime(vols[0]) if st["format"] == "RAR4" else None
+        if want_ext:
+            # The high-precision time flag set with NO time bytes behind it:
+            # the header is exactly as long as one without the field. No build
+            # writes that (up to 3.11: no flag; from 3.20: flag + bytes), so
+            # judging on it rejects every combo -- the same [NUKED] 2009-05
+            # Wii-CLiiCHE stored sets as the end block above. Streams only;
+            # the verify carries the original's headers.
+            h0 = _rar4_file_headers(vols[0], limit=1)
+            nlen = -1
+            try:   # the name length straight from the header (offset 26)
+                with open(vols[0], "rb") as fh:
+                    raw0 = fh.read(1 << 16)
+                p0 = 7 if raw0[:7] == RAR4_SIG else len(raw0)
+                while p0 + 32 <= len(raw0):
+                    t0 = raw0[p0 + 2]
+                    f0, s0 = struct.unpack_from("<HH", raw0, p0 + 3)
+                    if s0 < 7:
+                        break
+                    if t0 == 0x74:
+                        nlen = struct.unpack_from("<H", raw0, p0 + 26)[0]
+                        break
+                    p0 += s0 + (struct.unpack_from("<I", raw0, p0 + 7)[0]
+                                if f0 & 0x8000 else 0)
+            except (OSError, IndexError, struct.error):
+                nlen = -1
+            if h0 and nlen >= 0 and not h0[0]["flags"] & 0x200:
+                fl = h0[0]["flags"]
+                bare = (32 + (8 if fl & 0x100 else 0) + (8 if fl & 0x400 else 0)
+                        + nlen)
+                if h0[0]["size"] == bare:
+                    self._log("    the file header sets the high-precision "
+                              "time flag but holds no time bytes — no build "
+                              "writes that; not judging on it, the original's "
+                              "headers travel with the .rsr.", "dim")
+                    want_ext = None
         # Four bytes of header no build in the pack writes. Worth saying out
         # loud, because in a volumed set it moves every split point and the
         # replay comes back different in every volume for no reason the recipe
