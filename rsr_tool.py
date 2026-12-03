@@ -10170,6 +10170,22 @@ class RsrToolAPI:
                 passes.insert(0, (cands[0], rr_sectors))
             else:
                 passes.append((cands[0], rr_sectors))
+        # A record asked for as a PERCENTAGE. rar 3.x -rr<N>% writes the same
+        # sector count into every full volume and scales the short last one
+        # down; an explicit -rr<sectors> writes the full count into the last
+        # volume as well, and plain -rr is about 1%. Disney_Think_Fast-WiiVER
+        # (rar 3.80 -mt2 -rr2%, 95 x 50 MB, 1,565 sectors, last volume 497):
+        # the default lost a volume on every combo and the exact pass waited
+        # behind 4,967 of them. The last volume's own count tells: smaller
+        # than the others means scaled, so the percentage leads.
+        if (sweep_rr == 0 and rr_sectors > 0 and rr_pct >= 2
+                and unp_here >= 29 and len(vols) > 1):
+            try:
+                last_secs = rar4_rr_sectors(vols[-1])
+            except Exception:
+                last_secs = 0
+            if 0 < last_secs < rr_sectors:
+                passes.insert(0, (cands[0], f"{rr_pct}p"))
         # Only where _decisions_recipe can take the near miss; anywhere else an
         # early stop would only leave the rest of the sweep unrun.
         self._tl.early_ok = (not getattr(self._tl, "no_early", False)
@@ -10230,7 +10246,10 @@ class RsrToolAPI:
                                         store_ms=_wants_ms(meta),
                                         ts_sw=ts_sw)
             if recipe:
-                if rr_pass != sweep_rr:
+                if isinstance(rr_pass, str):
+                    recipe["rr_ask_pct"] = int(rr_pass[:-1])
+                    recipe["rr_exact"] = False
+                elif rr_pass != sweep_rr:
                     recipe["rr_exact"] = True
                 break
             if self._budget_hit or getattr(self._tl, "early_splice", False):
@@ -13464,7 +13483,8 @@ class RsrToolAPI:
         # is where rar wants -rr, and a plain -rr is the ask: only the default
         # scales the short last volume. Without this every combo is rejected
         # on volume structure before its streams are ever looked at.
-        if rr_sectors >= 0:
+        # A str is a percentage ask ("2p", see the sweep's passes).
+        if isinstance(rr_sectors, str) or rr_sectors >= 0:
             vol_args.append("-rr" if not rr_sectors else f"-rr{rr_sectors}")
         srcs = [str(p) for p in src_files]
         # What the original's volume structure has to come back as.
@@ -14333,7 +14353,13 @@ class RsrToolAPI:
             # recovered count is the fallback, for a release that really did
             # ask for a specific size -- see the walk in _verify_replay.
             n = int(recipe.get("rr_sectors") or 0)
-            tail.append(f"-rr{n}" if recipe.get("rr_exact") and n else "-rr")
+            if recipe.get("rr_exact") and n:
+                tail.append(f"-rr{n}")
+            elif recipe.get("rr_ask_pct"):
+                # rar 3.x -rr<N>%: full count per volume, last one scaled
+                tail.append(f"-rr{int(recipe['rr_ask_pct'])}p")
+            else:
+                tail.append("-rr")
         if comment_file:
             tail.append(f"-z{comment_file}")
         if recipe.get("locked"):
