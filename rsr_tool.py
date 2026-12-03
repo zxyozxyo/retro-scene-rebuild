@@ -11955,6 +11955,17 @@ class RsrToolAPI:
         if box is None:
             return False
         bigbox = big >= self.DOS_BIG_SOURCE
+        # Scaled to the source. A flat 30 min let one hung build -- RAR 1.40.2
+        # beta stops at its paged help waiting for a key -- hold a worker for
+        # half an hour per combo on 1998 0day sets of a few hundred KB, and
+        # parked them. 20 s per MB is 10x DOSBox's slowest measured pace
+        # (0.5 MB/s); the big sets the 1,800 s was raised for keep it.
+        try:
+            tot_mb = sum(Path(s).stat().st_size for s in srcs) / (1 << 20)
+        except OSError:
+            tot_mb = 0
+        if tot_mb:
+            timeout = min(timeout, max(240, int(20 * tot_mb)))
         # DOSBox cannot open a folder whose path is not plain ASCII: with the
         # work folder under C:\Users\Hélène\... every DOS pack "produced
         # nothing". Such folders are handed to it through a short ASCII
@@ -13153,6 +13164,22 @@ class RsrToolAPI:
                 self._log("    DOS builds skipped: this archive is RAR 3.x "
                           f"format (unp_ver {unp_max}) and no DOS build in the "
                           "pack writes 3.x.", "dim")
+        # The 16-bit RAR 1.x builds below 2.00 write the 1.5 format (unp_ver
+        # 15) and never stamp 20; 1.40 predates the "Rar!" archive altogether
+        # (and hangs at its paged help on a 1.5+ command line). On a 2.0
+        # archive they are a guaranteed miss, each a full DOSBox pack -- about
+        # half the DOS tail of the 1998 0day sets.
+        if dos and fmt == "RAR4" and unp_max and unp_max < 29:
+            def _n16(e):
+                m = re.match(r"\d{4}-\d{2}-\d{2}_dosrar(\d{3})", e.name)
+                return int(m.group(1)) if m else 0
+            floor = 200 if unp_max >= 20 else 150
+            kept = [e for e in dos if not 0 < _n16(e) < floor]
+            if len(kept) < len(dos):
+                self._log(f"    {len(dos) - len(kept)} DOS RAR 1.x build(s) "
+                          f"skipped — they cannot write this archive's format "
+                          f"(unp_ver {unp_max}).", "dim")
+            dos = kept
         if dos and fmt == "RAR4":
             names = [Path(s).name for s in src_files]
             if all(self._is_83(x) for x in names):
