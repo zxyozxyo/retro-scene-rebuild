@@ -12200,10 +12200,16 @@ class RsrToolAPI:
                     return True
                 self._dos_blind(wdir)
                 return False
+            fired = []
             if ready is not None:
                 # Killed the moment `ready` has seen enough (a finished volume
                 # that departs from the original); the caller reads why.
-                self._run_until(argv, ready, timeout=timeout,
+                def _ready(_r=ready):
+                    if _r():
+                        fired.append(1)
+                        return True
+                    return False
+                self._run_until(argv, _ready, timeout=timeout,
                                 heartbeat=f"DOS {_exe_label(ex.name)}",
                                 cwd=None, env=env)
             else:
@@ -12211,6 +12217,10 @@ class RsrToolAPI:
                           heartbeat=f"DOS {_exe_label(ex.name)}", cwd=None,
                           env=env)
             log = wdir / "RARLOG.TXT"
+            if fired:
+                # stopped on purpose by the volume check, before rar could
+                # write its log: a rejected build, not a DOSBox failure
+                return False
             if not log.is_file():
                 self._log(f"      DOS {_exe_label(ex.name)}: produced no log — "
                           "DOSBox did not run the batch.", "warn")
