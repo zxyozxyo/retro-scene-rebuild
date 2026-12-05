@@ -11118,6 +11118,23 @@ class RsrToolAPI:
                         "tried": 0, "near_miss": len(targets)}
         if depth < 4 << 20:
             return None
+        # ...and, on a stream of gigabytes, a build that parted in its first
+        # twentieth is the wrong packer too. FAMILY.TRAINER.OUTDOOR.COLLECTION
+        # -SCOOPEX (Wii, 4.6 GB): rar 3.60 -mt2 parted at 72 MB (1.6%), and the
+        # replay spent 8 h walking record sizes and 11 h more splicing before
+        # it was stopped by hand. Every splice that has paid parted deep:
+        # Viewtiful_Joe 774 MB of 1.4 GB, BreakQuest 6.3 of 50 MB.
+        try:
+            obk = packed_blocks(Path(st["volumes"][0]))
+            stream = sum(sz for n in targets for _v, _o, sz in obk.get(n, ()))
+        except Exception:
+            stream = 0
+        if stream >= 2 << 30 and depth * 20 < stream:
+            self._log(f"    {_exe_label(exe)} parted after {depth:,} B of a "
+                      f"{stream:,} B stream ({depth * 100 / stream:.1f}%) — "
+                      "too early for a splice of that size to pay; not "
+                      "replaying it.", "dim")
+            return None
         # A DOS build is replayed through DOSBox like any DOS recipe: the
         # RAR/DOS32 line packs the same bytes run after run (three packs of
         # Viewtiful_Joe_JAP_GC-RARE parted at the same byte), and the splice
@@ -11149,7 +11166,7 @@ class RsrToolAPI:
         return {"exe": exe, "version": _exe_label(exe), "mt": mt_,
                 "dict_kb": dkb, "mc": sw_, "dirs": list(dirs),
                 "dirs_first": bool(dirs_first), "tried": 0,
-                "near_miss": len(targets)}
+                "near_miss": len(targets), "_no_stream": True}
 
     def _ppm_mem_recipe(self, st, targets, blocks, src_files, work, level,
                         solid, groups, vol_bytes, head_vol, newnum, dirs,
@@ -14770,8 +14787,13 @@ class RsrToolAPI:
         # down does its own record handling; go straight to it.
         av_signed = (st["format"] == "RAR4" and not st["byte_split"]
                      and bool(vols) and rar2_av_block(vols[0]) is not None)
+        # A recipe that reproduced NO stream (the decisions near miss) cannot
+        # come out the right size whatever record it asks for -- its streams
+        # differ in length -- so walking up to 14 whole packs for a size is
+        # pure cost (SCOOPEX Wii: 8 h). The splice recomputes the record.
+        no_stream = bool(recipe.pop("_no_stream", False))
         if (produced and recipe.get("rr_pct") and not st["byte_split"]
-                and not av_signed):
+                and not av_signed and not no_stream):
             # A padded end block (end_pad) is short in every replayed volume
             # but the last by design -- the delta puts it back -- and must
             # not set the recovery-record walk off hunting a size.
