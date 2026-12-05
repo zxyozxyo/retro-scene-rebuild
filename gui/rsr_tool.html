@@ -1207,8 +1207,7 @@ function upsertRow(d) {
   r.el.children[0].textContent = r.name;
   r.el.children[0].title = r.name;
   r.el.children[1].textContent = r.recipe;
-  r.el.children[1].title = r.note ? r.recipe + '
-' + r.note : r.recipe;
+  r.el.children[1].title = r.note ? r.recipe + ' — ' + r.note : r.recipe;
   r.el.children[2].textContent = r.status;
   r.el.children[2].className = 'qr-status qs-' + r.status;
 
