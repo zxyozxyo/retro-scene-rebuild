@@ -293,6 +293,9 @@ details.more summary:hover{color:var(--acc)}
                 Smallest releases first (learn recipes cheaply)</label>
               <label class="chk-row"><input type="checkbox" id="retry_walls">
                 Retry releases already swept to exhaustion</label>
+              <label class="chk-row" title="Scan only the releases that parked on the time budget last time, smallest first. Each one skips the combos it has already tried and runs with the budget given here instead of the usual one — for an overnight run."><input type="checkbox" id="parked_only">
+                Only retry releases parked on the time budget, smallest first, with
+                <input class="num" id="parked_budget_min" type="number" min="0" max="1440" value="240" style="width:60px"> min each</label>
               <label class="chk-row" title="Of 284 captured DOS-host archives, 284 were reproduced by a DOS build and none by a Windows build. With this on, a DOS-host archive is swept with the DOS builds only and a wall means no DOS build matched."><input type="checkbox" id="dos_host_only">
                 DOS-host archives: DOS builds only (skip the Windows backstop)</label>
               <label class="chk-row"><input type="checkbox" id="dict_ladder">
@@ -471,7 +474,7 @@ details.more summary:hover{color:var(--acc)}
           <div class="queue-hdr">
             <div onclick="sortQueue('name')" title="Sort by release name">Release<span class="arrow" id="qa-name"></span></div>
             <div onclick="sortQueue('recipe')" title="Sort by recipe — groups every release that shared a build">Recipe<span class="arrow" id="qa-recipe"></span></div>
-            <div onclick="sortQueue('status')" title="Sort by outcome — errors and walls first, then parked, then the rest">Status<span class="arrow" id="qa-status"></span></div>
+            <div onclick="sortQueue('status')" title="Sort by outcome — errors and walls first, then parked (closest to a match first), then the rest">Status<span class="arrow" id="qa-status"></span></div>
           </div>
           <div class="queue" id="queue"></div>
         </div>
@@ -565,6 +568,8 @@ window.addEventListener('pywebviewready', async () => {
   $('dict_ladder').checked = s.dict_ladder;
   $('budget_min').value = s.budget_min;
   $('retry_walls').checked = s.retry_walls;
+  if (s.parked_only !== undefined) $('parked_only').checked = s.parked_only;
+  if (s.parked_budget_min !== undefined) $('parked_budget_min').value = s.parked_budget_min;
   $('dos_host_only').checked = s.dos_host_only;
   $('small_first').checked = s.small_first;
   $('year_before').value = s.year_before || 0;
@@ -681,6 +686,8 @@ function cfg() {
     dict_ladder: $('dict_ladder').checked,
     budget_min: $('budget_min').value,
     retry_walls: $('retry_walls').checked,
+    parked_only: $('parked_only').checked,
+    parked_budget_min: $('parked_budget_min').value,
     dos_host_only: $('dos_host_only').checked,
     small_first: $('small_first').checked,
     year_before: +$('year_before').value,
@@ -1136,6 +1143,11 @@ function qCompare(a, b) {
   if (qSort.key === 'status') {
     const ra = KIND_RANK[a.kind] === undefined ? 99 : KIND_RANK[a.kind];
     const rb = KIND_RANK[b.kind] === undefined ? 99 : KIND_RANK[b.kind];
+    if (ra === rb && a.kind === 'parked') {
+      // parked: the closest first, so the ones worth a longer run lead
+      const c = (b.close || 0) - (a.close || 0);
+      if (c) return c;
+    }
     return ra === rb ? a.seq - b.seq : d * (ra - rb);
   }
   return d * (a.seq - b.seq);
@@ -1188,10 +1200,15 @@ function upsertRow(d) {
   r.status = d.status;
   r.kind = rowKind(d);
   if (d.recipe !== undefined) r.recipe = d.recipe || '';
+  // How close a parked release got (0-1 of its packed data written exactly)
+  // and why it stopped, so the queue can put the promising ones first.
+  if (d.close !== undefined) r.close = d.close || 0;
+  if (d.note !== undefined) r.note = d.note || '';
   r.el.children[0].textContent = r.name;
   r.el.children[0].title = r.name;
   r.el.children[1].textContent = r.recipe;
-  r.el.children[1].title = r.recipe;
+  r.el.children[1].title = r.note ? r.recipe + '
+' + r.note : r.recipe;
   r.el.children[2].textContent = r.status;
   r.el.children[2].className = 'qr-status qs-' + r.status;
 

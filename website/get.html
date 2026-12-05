@@ -29,6 +29,13 @@
 </ol>
 <p>The release comes out in the output folder, with its NFO, SFV and other release files. Every volume is checked against the original hashes, and the app tells you plainly if anything doesn't match.</p>
 
+<h2>From the command line</h2>
+<p>The same rebuild without the window, for scripts and batch jobs. Open a command prompt in the RetroVault folder:</p>
+<pre>.venv\Scripts\python rsr_rebuild.py single release.rsr "C:\my files" "C:\rebuilt"
+.venv\Scripts\python rsr_rebuild.py batch "C:\my files" "C:\rebuilt"
+.venv\Scripts\python rsr_rebuild.py check</pre>
+<p><b>single</b> rebuilds one release. <b>batch</b> finds every release your files belong to, fetches its .rsr from this site, and rebuilds each into its own folder. <b>check</b> lists the archiver builds that are missing. It exits with 0 when everything rebuilt and matched the original hashes, and 1 when something did not. Your files are never changed.</p>
+
 <h2>Help and feedback</h2>
 <p>Questions, corrections or a release that won't rebuild: email <a href="mailto:admin@retroscenerebuild.com">admin@retroscenerebuild.com</a>, or open an issue on <a href="__REPO__/issues">GitHub</a>.</p>
 </div>

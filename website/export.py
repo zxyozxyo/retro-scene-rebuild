@@ -178,6 +178,61 @@ def nfo_text(raw: bytes) -> str:
     return t.replace("\r\n", "\n").replace("\r", "\n")
 
 
+_ZIP_LABEL = {"stored": "stored", "verbatim": "carried as is",
+              "preflate": "deflate rebuilt by preflate"}
+
+
+def recipe_line(man) -> str:
+    """How each archive was packed, as a command line would say it: the
+    build and its switches for RAR, the zipper settings for ZIP. Builds and
+    switches only -- nothing about who packed it or where it came from."""
+    out = []
+    for st in man.get("sets", []):
+        r = st.get("recipe") or {}
+        if r.get("version"):
+            v = str(r["version"])
+            m = re.match(r"(\d{4}-\d{2}-\d{2}) (.+)", v)
+            d = re.match(r"(\d{4}-\d{2}-\d{2})_dos(32)?rar(\d)(\d\d)", v, re.I)
+            if m:
+                name = f"RAR {m.group(2)} ({m.group(1)})"
+            elif d:          # DOS builds keep their file name as the label
+                name = (f"{'RAR/DOS32' if d.group(2) else 'DOS RAR'} "
+                        f"{d.group(3)}.{d.group(4)} ({d.group(1)})")
+            else:
+                name = f"RAR {v.removesuffix('.exe')}"
+            sw = []
+            if r.get("level") not in (None, -1):
+                sw.append(f"-m{r['level']}")
+            if r.get("dict_kb"):
+                sw.append(f"-md{r['dict_kb']}k")
+            if (r.get("mt") or 0) > 0:
+                sw.append(f"-mt{r['mt']}")
+            if r.get("solid"):
+                sw.append("-s")
+            sw += [str(x) for x in (r.get("mc") or []) if not str(x).startswith("@")]
+            if r.get("volume_bytes"):
+                sw.append(f"-v{r['volume_bytes']}b")
+            if r.get("rr_ask_pct"):
+                sw.append(f"-rr{int(r['rr_ask_pct'])}p")
+            elif r.get("rr_exact") and r.get("rr_sectors"):
+                sw.append(f"-rr{r['rr_sectors']}")
+            elif r.get("rr_pct"):
+                sw.append("-rr")
+            out.append(" ".join([name] + sw))
+        elif st.get("format") == "ZIP":
+            labels = sorted({_ZIP_LABEL.get((f.get("recipe") or {}).get("impl"),
+                                            (f.get("recipe") or {}).get("label") or "")
+                             for f in st.get("files", []) if f.get("recipe")} - {""})
+            if labels:
+                out.append("ZIP: " + ", ".join(labels))
+    seen, uniq = set(), []
+    for x in out:
+        if x not in seen:
+            seen.add(x)
+            uniq.append(x)
+    return " | ".join(uniq[:3]) + (" | …" if len(uniq) > 3 else "")
+
+
 def one(row, out: Path, clash=frozenset()):
     name, rsr_path, kind, fmt, verify, rver, level, mt = row
     p = Path(rsr_path)
@@ -202,6 +257,7 @@ def one(row, out: Path, clash=frozenset()):
         "group": name.rsplit("-", 1)[1] if "-" in name else "",
         "kind": kind, "format": fmt, "verify": verify,
         "packer": rver or "", "level": level, "mt": mt,
+        "recipe": recipe_line(man),
         "sets": [{
             "stem": s.get("stem"), "format": s.get("format"),
             "files": [[f["name"], f.get("size"), f.get("crc32")] for f in s.get("files", [])],

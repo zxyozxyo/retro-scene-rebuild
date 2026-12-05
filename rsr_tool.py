@@ -92,6 +92,8 @@ WORK_OWNER_SUFFIX = ".owner"
 # A folder made before owner files existed is only removed when nothing in it
 # has changed for this long. A live sweep writes into its folder constantly.
 WORK_UNMARKED_AGE_S = 24 * 3600
+# How often a running scan repeats that clean-up.
+WORK_CLEAN_EVERY_S = 3 * 3600
 
 
 def _process_start(pid: int):
@@ -5200,6 +5202,11 @@ class RsrToolAPI:
         self._ev_wake.set()
 
     def _log(self, msg: str, cls: str = "info"):
+        # A check run for its verdict only (the zip layer of a zip>rar,
+        # before the RAR) keeps its per-file lines out of the log; its
+        # errors still show.
+        if getattr(self._tl, "quiet", False) and cls not in ("err", "warn"):
+            return
         # With several captures in flight the log interleaves, and a bare
         # "extracting 4,098 MB" belongs to no visible release. The tag is
         # thread-local, so each capture stamps its own lines and a single
@@ -5619,6 +5626,10 @@ class RsrToolAPI:
             "dict_ladder": bool(cfg.get("dict_ladder", False)),
             "budget_min": _num(cfg.get("budget_min"), 45, int),
             "retry_walls": bool(cfg.get("retry_walls", False)),
+            # A run of ONLY the releases parked on the budget, smallest
+            # first, each with its own (longer) budget -- for overnight.
+            "parked_only": bool(cfg.get("parked_only", False)),
+            "parked_budget_min": _num(cfg.get("parked_budget_min"), 240, int),
             # Off by default: it changes what a WALL means (see _sweep_recipe).
             "dos_host_only": bool(cfg.get("dos_host_only", False)),
             # How many years BEFORE and AFTER the release to sweep; both 0
@@ -5690,6 +5701,9 @@ class RsrToolAPI:
             "budget_min": max(0, min(1440, _num(s.get("budget_min"),
                                                 cur["budget_min"], int))),
             "retry_walls": bool(s.get("retry_walls", cur["retry_walls"])),
+            "parked_only": bool(s.get("parked_only", cur["parked_only"])),
+            "parked_budget_min": max(0, min(1440, _num(
+                s.get("parked_budget_min"), cur["parked_budget_min"], int))),
             "dos_host_only": bool(s.get("dos_host_only",
                                         cur["dos_host_only"])),
             "year_before": max(0, min(40, _num(s.get("year_before"),
@@ -6414,6 +6428,31 @@ class RsrToolAPI:
             self._log("Smallest releases first — priors learned on cheap "
                       "releases make the expensive ones land on combo #1.",
                       "dim")
+        if s.get("parked_only"):
+            # Only what parked on the budget last time, smallest packed data
+            # first (the cheap ones land, and teach the expensive ones), with
+            # the longer budget. Each skips what it already tried, by name.
+            parked = {}
+            try:
+                con = self._db()
+                try:
+                    for n, pk in con.execute(
+                            "SELECT release, packed FROM misses "
+                            "WHERE kind='parked'"):
+                        parked[n] = pk or 0
+                finally:
+                    con.close()
+            except Exception:
+                pass
+            before = len(folders)
+            folders = [f for f in folders if _release_name(f) in parked]
+            folders.sort(key=lambda f: (parked[_release_name(f)] == 0,
+                                        parked[_release_name(f)]))
+            s = dict(s)
+            s["budget_min"] = int(s.get("parked_budget_min") or 240)
+            self._log(f"Parked releases only: {len(folders):,} of {before:,} "
+                      f"folder(s), smallest first, "
+                      f"{s['budget_min']} min budget each.", "info")
         if len(roots) > 1:
             self._log(f"{len(folders)} release folder(s) across "
                       f"{len(roots)} folders:", "info")
@@ -6613,15 +6652,23 @@ class RsrToolAPI:
                     # 2026-11-01 that way, resumed at combo 600-1,700 the next
                     # day with no DOS pack at all, and were written off.
                     pos = 0
-                self._db_miss(rel, "parked", "time budget", len(exes),
-                              combos=pos, order_sig=sig)
+                    self._tried_clear(rel)
+                note_, depth_, packed_ = self._db_miss(
+                    rel, "parked", "time budget", len(exes),
+                    combos=pos, order_sig=sig)
+                close_ = (round(depth_ / packed_, 4)
+                          if depth_ and packed_ else 0)
                 # Its own status word, not "skipped". A parked release was
                 # searched and ran out of time; a skipped one was never looked
                 # at. Reading the same grey "skipped" for both hides the
                 # unfinished work in among the two thousand deliberate passes.
                 self._emit("row", {"name": rel, "status": "parked",
-                                   "recipe": "parked — time budget",
-                                   "kind": "parked"})
+                                   "recipe": ("parked — time budget"
+                                              + (f" · {close_ * 100:.0f}% of the "
+                                                 "packed data matched"
+                                                 if close_ else "")),
+                                   "kind": "parked", "close": close_,
+                                   "note": note_ or ""})
                 with lock:
                     counters["parked"] += 1
                 return
@@ -6677,9 +6724,18 @@ class RsrToolAPI:
         self._queue_by_name = {_release_name(f): f for f in folders}
         self._queue_total = len(folders)
         live: list = []
+        # The clean-up at scan start, again every few hours: a scan of a big
+        # set runs for days, and folders left by runs stopped meanwhile (a
+        # second copy of the tool, a killed DOSBox) waited until the next
+        # scan. Same rules -- only a dead owner's folder, or an unmarked one
+        # untouched for 24 h, and never one still in use.
+        next_clean = time.monotonic() + WORK_CLEAN_EVERY_S
         while pending or live:
             if self._stop.is_set():
                 break
+            if time.monotonic() > next_clean:
+                next_clean = time.monotonic() + WORK_CLEAN_EVERY_S
+                self._clean_old_work()
             want = self._job_slots()
             while len(live) < want:
                 with self._queue_lock:
@@ -8550,6 +8606,25 @@ class RsrToolAPI:
                       "unpacked files first, then the zips around it.", "info")
             if not sets:
                 return {"ok": False, "error": "no RAR set in the zips"}
+            # The zip layer FIRST, around the original volumes: the inner RAR
+            # sweep can run for hours, and only then did it show whether the
+            # zips themselves could be made again at all. Nothing is written
+            # here; the real zip pass after the RAR finds its recipes learned.
+            t_z = time.monotonic()
+            self._tl.quiet = True
+            try:
+                pre = self._capture_zip(folder, store, s, rel, zips, dry=True)
+            finally:
+                self._tl.quiet = False
+            if not pre.get("ok"):
+                self._log("  ✗ the zips around the RAR cannot be made again "
+                          f"({pre.get('error') or 'unverified'}) — not "
+                          "sweeping the RAR inside them.", "err")
+                return {"ok": False,
+                        "error": f"zip layer: {pre.get('error') or 'unverified'}"}
+            self._log(f"  ✓ the zip layer reproduces around the original "
+                      f"volumes ({time.monotonic() - t_z:,.0f}s) — now the "
+                      "RAR inside.", "ok")
             self._budget_min = max(0, _num(s.get("budget_min"), 0, int))
             self._deadline = None
             self._budget_hit = False
@@ -8582,7 +8657,7 @@ class RsrToolAPI:
 
     def _capture_zip(self, folder: Path, store: Path, s: dict, rel: str,
                      zips: list[Path], nested: dict | None = None,
-                     note: dict | None = None) -> dict:
+                     note: dict | None = None, dry: bool = False) -> dict:
         """Capture a ZIP release: headers verbatim, streams by recipe.
 
         The same rule as everywhere else — the .rsr is written only after it
@@ -8976,6 +9051,10 @@ class RsrToolAPI:
                     "verify": "exact",
                 })
 
+            if dry:
+                # zip>rar: the zip layer proved reproducible around the
+                # ORIGINAL volumes; nothing is written (see _capture_nested)
+                return {"ok": True, "dry": True, "error": ""}
             manifest["sidecars"] = self._capture_sidecars(folder, s, embedded,
                                                           manifest)
             out_dir = self._store_dir(store, folder, rel)
@@ -9474,6 +9553,10 @@ class RsrToolAPI:
             return {"ok": False, "error": f"cannot read packed blocks: {e}"}
         targets = {f["name"]: stream_digest(blocks[f["name"]])
                    for f in meta if f["name"] in blocks}
+        # For "how close did it get" on a park or a wall (misses.note)
+        self._tl.packed_total = sum(sz for n in targets
+                                    for _v, _o, sz in blocks[n])
+        self._tl.miss_note = None
         # Where each packed file's FIRST volume slice lives in the original.
         # The sweep compares a candidate against these bytes and can stop as
         # soon as volume one is written, instead of compressing the entire
@@ -10768,8 +10851,14 @@ class RsrToolAPI:
                         fallback = (ndiff, rec)
         if fallback is not None:
             return fallback[1]
-        self._log(f"      closest: {best[0]} of {len(targets)} under "
-                  f"{best[1] or 'none'}.", "dim")
+        # "0 of 1928 under none" read as a broken message; say what it means
+        if best[0]:
+            self._log(f"      solid-order try: closest was {best[0]} of "
+                      f"{len(targets)} stream(s), under {best[1]}.", "dim")
+        else:
+            self._log(f"      solid-order try: none of the {len(targets)} "
+                      "stream(s) came back under any of those versions.",
+                      "dim")
         return None
 
     def _mm_flip_recipe(self, st, meta, targets, blocks, order, src_files,
@@ -13482,8 +13571,62 @@ class RsrToolAPI:
                           and ts_sw not in (c[2] if len(c) > 2 else ())
                           else ()))
                       for c in combos]
+        # A TWIN already captured: the same content files (names and sizes)
+        # in a release the index has verified -- the zip>rar packaging of a
+        # release also out as plain volumes, a REPACK of the same files. Its
+        # build and thread count go first; one combo if it is wrong.
+        twin = self._twin_recipe(src_files, level, rel)
+        if twin:
+            lead = [c for c in combos if c[0].name == twin[1] and c[1] == twin[2]]
+            if lead:
+                combos = lead + [c for c in combos if not (
+                    c[0].name == twin[1] and c[1] == twin[2])]
+                self._log(f"    the same files are already captured as "
+                          f"{twin[0]} — its {_exe_label(twin[1])} "
+                          f"-mt{twin[2]} goes first.", "dim")
         sig = self._order_sig(combos)
-        start, when = self._resume_point(rel, sig)
+        orig_all = list(combos)
+        # The pass this sweep is: the same combo on another dictionary,
+        # recovery-record ask or volume size is a different combo.
+        tried_ctx = (f"{fmt}|{level}|{dict_kb}|{int(bool(solid))}|{vol_bytes}"
+                     f"|{rr_sectors}|{rung}|{groups or ''}|{int(bool(expanded))}")
+        # The RELEASE's name, not the folder swept: a zip>rar release sweeps
+        # its inner RAR from a work folder called "inner", and every nested
+        # release would share one record under that name.
+        tried_rel = getattr(self._tl, "rel", "") or rel
+        prior_tried, prior_best, prior_when = self._tried_load(tried_rel, tried_ctx)
+        start, when = 0, ""
+        carried_keys = 0
+        if prior_tried:
+            # By name, so it holds whatever order today's priors give. The
+            # closest combo of the last run is tried FIRST, not skipped: one
+            # combo's cost re-measures it, and its relatives (_promote_near)
+            # follow it straight away instead of hours later.
+            bkey = None
+            if prior_best:
+                bkey = (prior_best[1], int(prior_best[2]),
+                        tuple(prior_best[3] or ()))
+            left = [c for c in combos if _combo_key(c) not in prior_tried
+                    or _combo_key(c) == bkey]
+            lead = [c for c in left if _combo_key(c) == bkey]
+            skipped = len(combos) - len(left)
+            carried_keys = skipped
+            if skipped or lead:
+                combos = lead + [c for c in left if _combo_key(c) != bkey]
+                self._log(f"    ▶ {skipped:,} combo(s) already tried"
+                          + (f" (last run {prior_when})" if prior_when else "")
+                          + f" — skipped by name, whatever the order now; "
+                          f"{len(combos):,} left to check.", "ok")
+                if lead:
+                    self._log(f"    ◐ last run's closest, {_exe_label(bkey[0])} "
+                              f"-mt{bkey[1]} ({int(prior_best[0]):,} B before "
+                              "parting), goes first so its relatives follow "
+                              "it at once.", "dim")
+            if not combos:
+                prior_tried = set()
+                combos = list(orig_all)
+        else:
+            start, when = self._resume_point(rel, sig)
         if start >= len(combos):
             start = 0
         if start:
@@ -13620,6 +13763,16 @@ class RsrToolAPI:
                     self._sweep_pos = (start + k, sig)
                 else:
                     self._sweep_pos = (start + tried, sig)
+                bd_now = (getattr(self._tl, "depth_box", None) or {}).get("best")
+                if prior_best and (not bd_now or bd_now[0] < prior_best[0]):
+                    bd_now = prior_best
+                self._tried_save(tried_rel, tried_ctx, prior_tried | tried_set,
+                                 bd_now)
+                if prior_tried:
+                    # resumed by name: an offset means nothing here, and a
+                    # signature that never matches keeps the old offset
+                    # resume from ever reading one
+                    self._sweep_pos = (len(prior_tried | tried_set), "bykeys")
                 # "resumes from here" was a promise the tool cannot keep: the
                 # saved position is only reusable while the combo ORDER is
                 # unchanged, and every recipe learned in the meantime re-orders
@@ -13627,11 +13780,10 @@ class RsrToolAPI:
                 # order, re-swept ~10,500 combos and parked FURTHER from the
                 # end than it started. Say what actually governs it.
                 self._log(f"    ⏱ time budget reached after {tried} combo(s) "
-                          f"({start + tried:,} of {start + len(combos):,} "
+                          f"({start + carried_keys + tried:,} of {start + carried_keys + len(combos):,} "
                           "overall) — parking this release; the next run "
-                          "resumes from here only if the combo order is "
-                          "unchanged, and starts over if new recipes have "
-                          "re-ordered it.", "warn")
+                          "skips every combo tried so far, by name, "
+                          "whatever order new recipes put them in.", "warn")
                 self._log_best_partial(targets)
                 return None
 
@@ -13718,9 +13870,9 @@ class RsrToolAPI:
                         self._log(f"    ⏱ only {mins:,.0f} min of budget left "
                                   f"for {left} DOS combo(s) — at a full pack "
                                   f"each this will park in the tail. "
-                                  f"'{UI_FINISH_ONE}' is the way through; more "
-                                  f"budget on a later run will not help, the "
-                                  f"position is not kept.", "warn")
+                                  f"'{UI_FINISH_ONE}' is the way through; "
+                                  f"otherwise each later run carries on from "
+                                  f"the combos already tried.", "warn")
                     else:
                         self._log(f"    {mins:,.0f} min of budget left for "
                                   f"{left} DOS combo(s).", "dim")
@@ -13944,22 +14096,28 @@ class RsrToolAPI:
         # from 26 reads like a search that barely happened, when in fact the
         # whole space is now covered — which is exactly what makes the wall
         # that follows trustworthy.
+        if tried_rel and deadline:
+            # A pass that ran to its end inside a budgeted scan: if a later
+            # pass parks, the next run need not sweep this one again.
+            self._tried_save(tried_rel, tried_ctx, prior_tried | tried_set,
+                             (getattr(self._tl, "depth_box", None) or {}).get("best")
+                             or prior_best)
         self._tl.sweep_max_mt = max_mt
         skipped_ = getattr(self._tl, "dos_only_skipped", 0)
         if skipped_:
             # Under the DOS-only setting the Windows builds were never run, so
             # naming all 253 of them and the whole -mt ladder describes a
             # search that did not happen.
-            self._log(f"    swept {start + tried:,} DOS combo(s) across "
+            self._log(f"    swept {start + carried_keys + tried:,} DOS combo(s) across "
                       f"{getattr(self._tl, 'dos_only_builds', 0)} DOS build(s)"
                       f" — the {skipped_:,} Windows combo(s) were not tried"
-                      + (f" ({tried:,} this run, {start:,} carried over)"
-                         if start else "") + ".", "dim")
+                      + (f" ({tried:,} this run, {start + carried_keys:,} carried over)"
+                         if start or carried_keys else "") + ".", "dim")
         else:
-            self._log(f"    swept {start + tried:,} combo(s) across {len(exes)} "
+            self._log(f"    swept {start + carried_keys + tried:,} combo(s) across {len(exes)} "
                       f"build(s) × -mt 0–{max_mt}"
-                      + (f" ({tried:,} this run, {start:,} carried over)"
-                         if start else "") + ".", "dim")
+                      + (f" ({tried:,} this run, {start + carried_keys:,} carried over)"
+                         if start or carried_keys else "") + ".", "dim")
         return None
 
     @staticmethod
@@ -16470,6 +16628,7 @@ class RsrToolAPI:
                       "still been tidied as it went.", "warn")
 
         self._log("", "")
+        self._batch_failed = failed            # rsr_rebuild.py's exit code
         self._log(f"Batch rebuild complete — {done} rebuilt, {failed} failed, "
                   f"{miss} unmatched file(s)."
                   + (f" {stopped_n} stopped by hand (not failures — run "
@@ -17881,6 +18040,11 @@ class RsrToolAPI:
                       "miss.)", "dim")
             return None
         patches, carried, raw_bytes = {}, 0, 0
+        # streams already written back from their decisions and found equal
+        # to the original just below: the proof further down needs them
+        # again, and writing a 668 MB stream back twice was an hour of
+        # Macross_Ultimate_Frontier_JPN_PSP-Caravan for the same bytes.
+        proved: dict[str, bytes] = {}
         plain = self._splice_plain_crcs(produced[0])
         for name in odd:
             a = self._stream_of(ob[name])
@@ -17947,10 +18111,14 @@ class RsrToolAPI:
                                "original (a rule of the writer does not hold "
                                "here)")
                         patch = None
+                    else:
+                        proved[name] = a
                 except Exception as e:
                     why = f"has decisions that do not write back ({e})"
                     patch = None
                 del out
+            if patch is None or len(patch) > 65536:
+                proved.pop(name, None)
             if patch is not None and len(patch) > 65536:
                 # Decisions that found their way through but at length: a
                 # file that only needs packing behind its predecessor is a
@@ -18096,7 +18264,8 @@ class RsrToolAPI:
             vm["splice_index"] = ikey
         # prove it: put every volume together from the replay and compare
         streams = self._splice_streams(produced, index,
-                                       lambda k: deltas[k])
+                                       lambda k: deltas[k], proved=proved)
+        proved.clear()
         if streams is None:
             return None
         for vm, v in zip(volmeta, vols):
@@ -18129,9 +18298,12 @@ class RsrToolAPI:
             return pb
         return {fold[k.casefold()]: v for k, v in pb.items()}
 
-    def _splice_streams(self, produced, index, read, decode_text=None):
+    def _splice_streams(self, produced, index, read, decode_text=None,
+                        proved=None):
         """The ORIGINAL's stream of every file, in order: the replay's own
-        where nothing differs, written back from decisions where it does."""
+        where nothing differs, written back from decisions where it does.
+        `proved` holds streams the caller has just written back from these
+        same decisions and compared with the original (capture only)."""
         import rar3_splice
         try:
             pb = packed_blocks(produced[0])
@@ -18146,6 +18318,11 @@ class RsrToolAPI:
         for name in index["names"]:
             b = self._stream_of(pb[name])
             key = index["patches"].get(name)
+            if key and proved and name in proved and not (
+                    read(key)[:4] in (b"RAW0", b"STO0", b"SOL0", b"BIT0")
+                    or read(key).startswith(rar3_splice.MLS_MAGIC)):
+                out.append(proved[name])
+                continue
             if key:
                 blob = read(key)
                 if blob.startswith(b"RAW0"):
@@ -19085,6 +19262,23 @@ class RsrToolAPI:
             # as the corpus is learned, so a raw offset is only meaningful
             # against the order it was measured in.
             con.execute("ALTER TABLE misses ADD COLUMN order_sig TEXT")
+        # Which combos a parked release has already tried, BY NAME, per sweep
+        # pass (ctx), and the deepest near miss among them. An offset into
+        # the combo order (order_sig) is lost whenever a learned recipe
+        # re-orders the sweep -- Radikal_Bikers came back to a shifted order,
+        # re-swept ~10,500 combos and parked further from the end than it
+        # started. A set of names survives any order.
+        have = {r[1] for r in con.execute("PRAGMA table_info(misses)")}
+        for col, typ in (("note", "TEXT"), ("depth", "INT"),
+                         ("packed", "INT")):
+            # How close a park or a wall got, said in one line, plus the
+            # deepest any combo ran into the packed data and that data's
+            # size: the queue sorts parked releases closest first by it.
+            if col not in have:
+                con.execute(f"ALTER TABLE misses ADD COLUMN {col} {typ}")
+        con.execute("""CREATE TABLE IF NOT EXISTS sweep_tried(
+            release TEXT, ctx TEXT, judge TEXT, keys BLOB, best TEXT,
+            seen TEXT, PRIMARY KEY(release, ctx))""")
         # Backfill the priors from captures made before this table existed —
         # 45 releases already know the answer, and re-earning it one slow sweep
         # at a time would be silly.
@@ -19272,26 +19466,34 @@ class RsrToolAPI:
         the build pack grows, so it is skipped by default. 'parked' means the
         search was cut short by the budget and is always worth another go, so
         it is recorded for reporting but never skipped."""
+        note, depth, packed = self._miss_closeness(kind)
         try:
             con = self._db()
             try:
                 con.execute(
                     "INSERT INTO misses(release, kind, reason, seen, combos, "
-                    "builds, order_sig) VALUES(?,?,?,?,?,?,?) "
+                    "builds, order_sig, note, depth, packed) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(release) DO UPDATE "
                     "SET kind=excluded.kind, reason=excluded.reason, "
                     "seen=excluded.seen, builds=excluded.builds, "
-                    "combos=excluded.combos, order_sig=excluded.order_sig",
+                    "combos=excluded.combos, order_sig=excluded.order_sig, "
+                    "note=excluded.note, depth=excluded.depth, "
+                    "packed=excluded.packed",
                     (rel, kind, reason,
                      datetime.now(timezone.utc).isoformat(timespec="seconds"),
                      int(combos), builds,
                      order_sig or (self._judge_tag() if kind == "wall"
-                                   else "")))
+                                   else ""), note, depth, packed))
+                if kind != "parked":
+                    con.execute("DELETE FROM sweep_tried WHERE release=?",
+                                (rel,))
                 con.commit()
             finally:
                 con.close()
         except Exception:
             pass
+        return note, depth, packed
 
     def import_srrdb_priors(self) -> dict:
         """Seed the recipe priors from the legacy srrdb rebuild results.
@@ -19391,6 +19593,7 @@ class RsrToolAPI:
             con = self._db()
             try:
                 con.execute("DELETE FROM misses WHERE release=?", (rel,))
+                con.execute("DELETE FROM sweep_tried WHERE release=?", (rel,))
                 con.commit()
             finally:
                 con.close()
@@ -19415,6 +19618,122 @@ class RsrToolAPI:
             sw = ",".join(rest[0]) if rest and rest[0] else ""
             h.update(f"{ex.name}:{n}:{sw}\n".encode())
         return h.hexdigest()[:16]
+
+    def _miss_closeness(self, kind: str):
+        """(note, deepest bytes, packed bytes) for a park or a wall, from the
+        sweep that just ran on this thread; (None, None, None) otherwise.
+        Read once: the next release on this thread starts clean."""
+        if kind not in ("parked", "wall"):
+            return None, None, None
+        note = getattr(self._tl, "miss_note", None)
+        packed = getattr(self._tl, "packed_total", None)
+        bd = (getattr(self._tl, "depth_box", None) or {}).get("best")
+        depth = int(bd[0]) if bd else None
+        if bd and packed:
+            deep = (f"deepest: {_exe_label(bd[1])}"
+                    + ("" if (bd[3] and str(bd[3][0]) == self.DOS_MARK)
+                       else f" -mt{bd[2]}")
+                    + f" wrote {bd[0]:,} B of {packed:,} B exactly "
+                    f"({bd[0] * 100 / packed:.1f}%)")
+            note = f"{note}; {deep}" if note else deep
+        self._tl.miss_note = None
+        return note, depth, packed
+
+    def _twin_recipe(self, src_files, level, rel=""):
+        """(release, exe, mt) of a verified capture holding exactly these
+        content files (same names, same sizes) at the same level, or None."""
+        try:
+            mine = sorted((Path(f).name.lower(), Path(f).stat().st_size)
+                          for f in src_files)
+        except OSError:
+            return None
+        if not mine or not self._db_path.is_file():
+            return None
+        big = max(mine, key=lambda x: x[1])
+        try:
+            con = self._db()
+            try:
+                base = lambda n: n.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                cands = [r for r, n in con.execute(
+                    "SELECT release, name FROM files WHERE size=? AND "
+                    "source='content' LIMIT 200", (big[1],))
+                    if base(n) == big[0]]
+                own = getattr(self._tl, "rel", "") or rel
+                for c in dict.fromkeys(cands):
+                    if c == own:
+                        continue
+                    theirs = sorted((base(n), sz) for n, sz in con.execute(
+                        "SELECT name, size FROM files WHERE release=? AND "
+                        "source='content'", (c,)))
+                    if theirs != mine:
+                        continue
+                    r = con.execute(
+                        "SELECT recipe_exe, mt, level FROM releases WHERE "
+                        "name=? AND verified=1 AND verify IN ('exact','delta')",
+                        (c,)).fetchone()
+                    if r and r[0] and (r[2] is None or int(r[2]) == int(level)):
+                        return c, r[0], int(r[1] or 0)
+            finally:
+                con.close()
+        except Exception:
+            return None
+        return None
+
+    def _tried_load(self, rel: str, ctx: str):
+        """(set of combo keys already tried, best near miss or None, when)
+        recorded for this release and sweep pass by today's judge."""
+        if not rel or not self._db_path.is_file():
+            return set(), None, ""
+        try:
+            con = self._db()
+            try:
+                r = con.execute("SELECT judge, keys, best, seen FROM "
+                                "sweep_tried WHERE release=? AND ctx=?",
+                                (rel, ctx)).fetchone()
+            finally:
+                con.close()
+            if not r or r[0] != self._judge_tag():
+                return set(), None, ""
+            keys = {(k[0], int(k[1]), tuple(k[2]))
+                    for k in json.loads(zlib.decompress(r[1]))}
+            best = json.loads(r[2]) if r[2] else None
+            return keys, best, (r[3] or "")[:10]
+        except Exception:
+            return set(), None, ""
+
+    def _tried_save(self, rel: str, ctx: str, keys: set, best):
+        """Record what this sweep pass has tried (see sweep_tried)."""
+        if not rel:
+            return
+        try:
+            blob = zlib.compress(json.dumps(
+                sorted([k[0], k[1], list(k[2])] for k in keys)).encode(), 9)
+            con = self._db()
+            try:
+                con.execute(
+                    "INSERT INTO sweep_tried(release, ctx, judge, keys, best, "
+                    "seen) VALUES(?,?,?,?,?,?) ON CONFLICT(release, ctx) DO "
+                    "UPDATE SET judge=excluded.judge, keys=excluded.keys, "
+                    "best=excluded.best, seen=excluded.seen",
+                    (rel, ctx, self._judge_tag(), blob,
+                     json.dumps(list(best)) if best else None,
+                     datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                con.commit()
+            finally:
+                con.close()
+        except Exception as e:
+            self._log(f"    (could not record the combos tried: {e})", "dim")
+
+    def _tried_clear(self, rel: str):
+        try:
+            con = self._db()
+            try:
+                con.execute("DELETE FROM sweep_tried WHERE release=?", (rel,))
+                con.commit()
+            finally:
+                con.close()
+        except Exception:
+            pass
 
     def _resume_point(self, rel: str, sig: str) -> tuple[int, str]:
         """(combos already tried, when) for a release a budget cut short.
@@ -19552,7 +19871,11 @@ class RsrToolAPI:
                     self._log(f"      no combo reached the stream comparison — "
                               f"{n_s:,} were rejected before it. Dominant "
                               f"reason(s): {lead}. {why}.", "warn")
+                    self._tl.miss_note = (f"never reached the stream "
+                                          f"comparison; mostly {top[0][0]} "
+                                          f"({top[0][1]:,} of {n_s:,})")
                 if not struct:
+                    self._tl.miss_note = "every combo failed before it could be judged"
                     self._log("      no combo reached the stream comparison, "
                               "and none was rejected on structure either — "
                               "every one failed before it could be judged.",
@@ -19563,6 +19886,8 @@ class RsrToolAPI:
                               " — those say nothing about this archive and are "
                               "a gap in the sweep, not a wall.", "warn")
             else:
+                self._tl.miss_note = ("rejected on volume structure, end "
+                                      "block or header")
                 self._log("      no combo reached the stream comparison — every "
                           "one was rejected on volume structure, end block or "
                           "header first.", "warn")
@@ -19579,6 +19904,7 @@ class RsrToolAPI:
             # "nearest" invited the one inference the data cannot support --
             # that this build was somehow closer than the others. It was not;
             # they all scored zero.
+            self._tl.miss_note = f"0 of {len(targets)} stream(s) matched"
             self._log(f"      closest: 0 of {len(targets)} stream(s) — no "
                       f"build reproduced even one. The sweep did reach the "
                       f"stream comparison (first to do so: {label}{mt_txt}), "
@@ -19588,6 +19914,8 @@ class RsrToolAPI:
         missed = [k for k in targets if k not in names]
         sw_txt = (" " + " ".join(str(x) for x in sw_ if str(x) != self.DOS_MARK)
                   ) if sw_ else ""
+        self._tl.miss_note = (f"{n_ok} of {len(targets)} stream(s) matched "
+                              f"under {label}{mt_txt}{sw_txt}")
         self._log(f"      closest: {n_ok} of {len(targets)} stream(s) "
                   f"matched under {label}"
                   f"{mt_txt}{sw_txt}"
@@ -20203,15 +20531,15 @@ class RsrToolAPI:
                 row = con.execute("SELECT rsr_path FROM releases WHERE name=?",
                                   (key,)).fetchone()
                 miss = con.execute(
-                    "SELECT kind, reason, seen, combos, builds FROM misses "
-                    "WHERE release=?", (key,)).fetchone()
+                    "SELECT kind, reason, seen, combos, builds, note FROM "
+                    "misses WHERE release=?", (key,)).fetchone()
             finally:
                 con.close()
             if not row and miss:
                 # Known, just not captured. "Not in the index" was technically
                 # true and practically useless: the scanner has a great deal to
                 # say about these — they are the releases worth reporting.
-                kind, reason, seen, combos, builds = miss
+                kind, reason, seen, combos, builds, note = miss
                 when = (seen or "")[:10]
                 if kind == "wall":
                     what = (f"Swept to exhaustion on {when} against "
@@ -20234,6 +20562,8 @@ class RsrToolAPI:
                 else:
                     what = (f"Failed on {when} before a recipe could be "
                             f"proved.\n\n{_explain_error(reason or '')}")
+                if note and kind in ("parked", "wall"):
+                    what += f"\n\nHow close it got: {note}."
                 return {"ok": False, "known": True, "kind": kind,
                         "error": f"{key}\n\n{what}\n\nNo .rsr is written until "
                                  f"a recipe is proved, so there is nothing to "

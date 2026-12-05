@@ -36,6 +36,8 @@ of the previous file would be needed).
 from __future__ import annotations
 
 import base64
+import functools
+import struct
 import collections
 import itertools
 import bisect
@@ -62,21 +64,38 @@ SDBITS = [2, 2, 3, 4, 5, 6, 6, 6]
 
 
 N = NC + DC + LDC + RC
+_LIT = [("L", _n) for _n in range(256)]   # one tuple per literal, shared
 
 
 def codes(lengths):
-    """Canonical codes: {sym: (code, length)}; and a 15-bit lookup."""
+    """Canonical codes: {sym: (code, length)}; and a 15-bit lookup.
+
+    Cached: a block's tables are built once to test them (block_ok) and
+    again to read with, and the writer asks for the same ones. Callers only
+    read what comes back."""
+    return _codes(tuple(lengths))
+
+
+@functools.lru_cache(maxsize=256)
+def _codes(lengths):
     out = {}
     look = [(0, 0)] * (1 << 15)
+    by_len = [[] for _ in range(16)]
+    for sym, ln in enumerate(lengths):
+        if 0 < ln < 16:
+            by_len[ln].append(sym)
     code = 0
     for L in range(1, 16):
-        for sym, ln in enumerate(lengths):
-            if ln == L:
-                out[sym] = (code, L)
-                pre = code << (15 - L)
-                for i in range(1 << (15 - L)):
-                    look[pre | i] = (sym, L)
-                code += 1
+        span = 1 << (15 - L)
+        for sym in by_len[L]:
+            out[sym] = (code, L)
+            pre = code << (15 - L)
+            if pre + span > len(look):
+                # an over-full set of lengths: the old loop wrote past
+                # the table's end the same way (list index error)
+                raise IndexError("code lengths over-subscribed")
+            look[pre:pre + span] = [(sym, L)] * span
+            code += 1
         code <<= 1
     return out, look
 
@@ -497,72 +516,147 @@ def parse_iter(data, decode_text=True):
 
     if not (yield from lz_next()):
         return
-    while pos < nbits:
-        syms = blocks[-1]["syms"]
-        n = dec(look["LD"])
-        syms.append(("L", n))
-        if n < 256:
-            continue
-        if n >= 271:
-            k = n - 271
-            if LBITS[k]:
-                syms.append(("X", get(LBITS[k]), LBITS[k]))
-            dn = dec(look["DD"])
-            syms.append(("D", dn))
-            b = DBITS[dn]
-            if b:
-                if dn > 9:
-                    if b > 4:
-                        syms.append(("X", get(b - 4), b - 4))
-                    if st["lowrep"] > 0:
-                        st["lowrep"] -= 1
-                    else:
-                        low = dec(look["LDD"])
-                        syms.append(("W", low))
-                        if low == 16:
-                            st["lowrep"] = 15
-                        else:
-                            st["prevlow"] = low
-                else:
-                    syms.append(("X", get(b), b))
-            continue
-        if n == 256:
-            bf = peek(16)
-            if bf & 0x8000:
-                blocks[-1]["end"] = (get(1), 1)
-                yield blocks.pop()
-                if not (yield from lz_next()):
-                    return
+    # The symbol loop, with the tokens worked out as it goes (what TokDec
+    # did in a second pass over a list of symbol tuples): one pass, the bit
+    # reader inline, everything in locals. A 668 MB stream is decoded four
+    # times by a splice, so this loop is most of its hours.
+    olds = [0, 0, 0, 0]
+    last = 0
+    _LB, _LD, _DB, _DD, _SB, _SD = LBITS, LDEC, DBITS, DDEC, SDBITS, SDDEC
+    u32 = struct.Struct(">I").unpack_from
+    lit = _LIT
+    while True:
+        blk = blocks[-1]
+        toks = blk["toks"] = []
+        add = toks.append
+        LD, DD, LDD, RD = look["LD"], look["DD"], look["LDD"], look["RD"]
+        prevlow = lowrep = 0
+        p = pos
+        while p < nbits:
+            i = p >> 3
+            n, ln = LD[(u32(buf, i)[0] >> (17 - (p & 7))) & 0x7FFF]
+            if not ln:
+                raise ValueError(f"bad code at bit {p}")
+            p += ln
+            if n < 256:
+                add(lit[n])
                 continue
-            blocks[-1]["end"] = (get(2), 2)
+            if n >= 271:
+                k = n - 271
+                ln = _LD[k] + 3
+                nb = _LB[k]
+                if nb:
+                    i = p >> 3
+                    ln += (u32(buf, i)[0] >> (32 - (p & 7) - nb)) & ((1 << nb) - 1)
+                    p += nb
+                i = p >> 3
+                dn, cl = DD[(u32(buf, i)[0] >> (17 - (p & 7))) & 0x7FFF]
+                if not cl:
+                    raise ValueError(f"bad code at bit {p}")
+                p += cl
+                dist = _DD[dn] + 1
+                b = _DB[dn]
+                if b:
+                    if dn > 9:
+                        if b > 4:
+                            nb = b - 4
+                            i = p >> 3
+                            dist += ((u32(buf, i)[0] >> (32 - (p & 7) - nb)) & ((1 << nb) - 1)) << 4
+                            p += nb
+                        if lowrep > 0:
+                            lowrep -= 1
+                            dist += prevlow
+                        else:
+                            i = p >> 3
+                            low, cl = LDD[(u32(buf, i)[0] >> (17 - (p & 7))) & 0x7FFF]
+                            if not cl:
+                                raise ValueError(f"bad code at bit {p}")
+                            p += cl
+                            if low == 16:
+                                lowrep = 15
+                                dist += prevlow
+                            else:
+                                dist += low
+                                prevlow = low
+                    else:
+                        i = p >> 3
+                        dist += (u32(buf, i)[0] >> (32 - (p & 7) - b)) & ((1 << b) - 1)
+                        p += b
+                if dist >= 0x2000:
+                    ln += 1
+                    if dist >= 0x40000:
+                        ln += 1
+                olds = [dist, olds[0], olds[1], olds[2]]
+                last = ln
+                add(("M", ln, dist))
+                continue
+            if n == 256:
+                break
+            if n == 257:
+                pos = p
+                raw = []
+                fb = get(8)
+                raw.append(("X", fb, 8))
+                ln = (fb & 7) + 1
+                if ln == 7:
+                    v = get(8)
+                    raw.append(("X", v, 8))
+                    ln = v + 7
+                elif ln == 8:
+                    v = get(16)
+                    raw.append(("X", v, 16))
+                    ln = v
+                for _ in range(ln):
+                    raw.append(("X", get(8), 8))
+                p = pos
+                add(("F", raw))
+                continue
+            if n == 258:
+                add(("M", last, olds[0]))
+                continue
+            if n < 263:
+                k = n - 259
+                dist = olds[k]
+                del olds[k]
+                olds.insert(0, dist)
+                i = p >> 3
+                rn, cl = RD[(u32(buf, i)[0] >> (17 - (p & 7))) & 0x7FFF]
+                if not cl:
+                    raise ValueError(f"bad code at bit {p}")
+                p += cl
+                ln = _LD[rn] + 2
+                nb = _LB[rn]
+                if nb:
+                    i = p >> 3
+                    ln += (u32(buf, i)[0] >> (32 - (p & 7) - nb)) & ((1 << nb) - 1)
+                    p += nb
+                last = ln
+                add(("M", ln, dist))
+                continue
+            k = n - 263
+            dist = _SD[k] + 1
+            nb = _SB[k]
+            if nb:
+                i = p >> 3
+                dist += (u32(buf, i)[0] >> (32 - (p & 7) - nb)) & ((1 << nb) - 1)
+                p += nb
+            olds = [dist, olds[0], olds[1], olds[2]]
+            last = 2
+            add(("M", 2, dist))
+        else:
+            pos = p
+            break                       # ran off the end without an end symbol
+        pos = p
+        bf = peek(16)
+        if bf & 0x8000:
+            blk["end"] = (get(1), 1)
             yield blocks.pop()
-            return
-        if n == 257:
-            fb = get(8)
-            syms.append(("X", fb, 8))
-            ln = (fb & 7) + 1
-            if ln == 7:
-                v = get(8)
-                syms.append(("X", v, 8))
-                ln = v + 7
-            elif ln == 8:
-                v = get(16)
-                syms.append(("X", v, 16))
-                ln = v
-            for _ in range(ln):
-                syms.append(("X", get(8), 8))
+            if not (yield from lz_next()):
+                return
             continue
-        if n == 258:
-            continue
-        if n < 263:
-            ln_n = dec(look["RD"])
-            syms.append(("R", ln_n))
-            if LBITS[ln_n]:
-                syms.append(("X", get(LBITS[ln_n]), LBITS[ln_n]))
-            continue
-        k = n - 263
-        if SDBITS[k]:
-            syms.append(("X", get(SDBITS[k]), SDBITS[k]))
+        blk["end"] = (get(2), 2)
+        yield blocks.pop()
+        return
     if blocks:
         yield blocks.pop()
 
@@ -576,6 +670,8 @@ class TokDec:
         self.olds = [0, 0, 0, 0]; self.last = 0
 
     def block(self, b):
+        if "toks" in b:
+            return b["toks"]            # worked out by parse_iter itself
         if "ppm" in b:
             if b.get("out") is not None:
                 return [("P", b["ppm"], b["out"])]
@@ -776,12 +872,28 @@ class Writer:
         C = {"L": codes(t[:NC])[0], "D": codes(t[NC:NC + DC])[0],
              "W": codes(t[NC + DC:NC + DC + LDC])[0],
              "R": codes(t[NC + DC + LDC:])[0]}
+        # Bits.put inlined: one call per symbol was a third of a write.
+        acc, nb, out = w.acc, w.n, w.out
         for s in syms:
             if s[0] == "X":
-                w.put(s[1], s[2])
+                L = s[2]
+                if not L:
+                    continue
+                c = s[1] & ((1 << L) - 1)
             else:
                 c, L = C[s[0]][s[1]]
-                w.put(c, L)
+            acc = (acc << L) | c
+            nb += L
+            if nb >= 32:
+                k = nb >> 3
+                nb -= k << 3
+                out += (acc >> nb).to_bytes(k, "big")
+                acc &= (1 << nb) - 1
+        w.acc, w.n = acc, nb
+        while w.n >= 8:
+            w.n -= 8
+            w.out.append((w.acc >> w.n) & 0xFF)
+        w.acc &= (1 << w.n) - 1
         c, L = C["L"][256]
         w.put(c, L)
         w.put(end[0], end[1])
@@ -1050,38 +1162,63 @@ def _apply(replayed: bytes, doc: dict, sink, decode_text: bool) -> int:
     end = tuple(doc["end"])
 
     def patched():
+        """The original's tokens, a list at a time: a replay block with no
+        span in it passes through whole (the token-at-a-time walk below is
+        kept for the blocks that have one, and is the old rule exactly)."""
         si = 0
         drop = 0
         ib = 0
-        for t in _flat(replayed, decode_text):
-            while si < len(spans) and spans[si][0] == ib and not drop:
-                yield from spans[si][2]
-                drop = spans[si][1]
-                si += 1
-                if drop:
-                    break
-            ib += 1
-            if drop:
-                drop -= 1
+        ns = len(spans)
+        for toks, _k, _e in read_blocks(replayed, decode_text):
+            n = len(toks)
+            nxt = spans[si][0] if si < ns else None
+            if not drop and (nxt is None or nxt < ib or nxt >= ib + n):
+                # (a span index behind ib can never match again, exactly as
+                # in the walk, so it holds the rest back as it did)
+                yield toks
+                ib += n
                 continue
-            yield t
-        while si < len(spans):         # spans that begin at the very end
-            yield from spans[si][2]
+            out = []
+            for t in toks:
+                while si < ns and spans[si][0] == ib and not drop:
+                    out.extend(spans[si][2])
+                    drop = spans[si][1]
+                    si += 1
+                    if drop:
+                        break
+                ib += 1
+                if drop:
+                    drop -= 1
+                    continue
+                out.append(t)
+            yield out
+        tail = []
+        while si < ns:                 # spans that begin at the very end
+            tail.extend(spans[si][2])
             si += 1
+        if tail:
+            yield tail
 
     w = Writer(sink)
     it = patched()
+    pend, pi = [], 0
     total_blocks = sum(n for _c, n in doc["blocks"])
     bi = 0
     for count, times in doc["blocks"]:
         for _ in range(times):
-            blk = []
-            for _i in range(count):
-                blk.append(next(it))
+            while len(pend) - pi < count:
+                more = next(it, None)
+                if more is None:
+                    raise ValueError("the replay has fewer decisions than "
+                                     "the patch accounts for")
+                pend = pend[pi:] + more if pi < len(pend) else more
+                pi = 0
+            blk = pend[pi:pi + count]
+            pi += count
             last = bi == total_blocks - 1
             w.block(blk, bi not in nokeep, end if last else (1, 1))
             bi += 1
-    if next(it, None) is not None:
+    if pi < len(pend) or any(more for more in it):
         raise ValueError("the replay has more decisions than the patch "
                          "accounts for")
     w.close()

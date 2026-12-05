@@ -151,7 +151,7 @@ def release_page(rec):
         packer += f" · -mt{rec['mt']}"
     facts = [("System", sys_name(rec["sys"])), ("Group", rec.get("group")),
              ("Date", rec.get("date")), ("Type", KIND_LABEL.get(rec.get("kind"), rec.get("kind"))),
-             ("Packer", packer or None),
+             ("Packed with", rec.get("recipe") or packer or None),
              ("Rebuild", VERIFY_LABEL.get(rec.get("verify"), rec.get("verify")))]
     fact_html = "".join(f"<dt>{k}</dt><dd>{e(str(v))}</dd>" for k, v in facts if v)
     # the release's own nfo/sfv/proof files that can be downloaded one by one
