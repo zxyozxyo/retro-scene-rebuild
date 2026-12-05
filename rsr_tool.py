@@ -20222,9 +20222,15 @@ class RsrToolAPI:
                     what = (f"Checked against its own .sfv on {when} and found "
                             f"damaged.\n\n{_explain_error(reason or '')}")
                 elif kind == "parked":
-                    what = (f"Parked on {when} after {combos:,} of the "
-                            f"{builds}-build sweep — the time budget ran out, "
-                            f"not the search. The next run resumes from there.")
+                    # combos counts attempts (a build × thread count ×
+                    # switches), builds the pack's builds: one build is tried
+                    # many ways, so "8,648 of the 356-build sweep" read as if
+                    # the count had run past the end.
+                    what = (f"Parked on {when} after {combos:,} attempt(s) "
+                            f"— each one a build from the {builds}-build pack "
+                            f"with one set of thread count and switches. The "
+                            f"time budget ran out, not the search; the next "
+                            f"run resumes from there.")
                 else:
                     what = (f"Failed on {when} before a recipe could be "
                             f"proved.\n\n{_explain_error(reason or '')}")
