@@ -635,11 +635,7 @@ function startPipeline() {
   if (watchArmed) { addLog('Disarm Watch mode before starting manually.', 'warn'); return; }
   if (modEnabled[1] && document.getElementById('m1-known-only').checked
       && !document.getElementById('m1-dry').checked
-      && !confirm('File Sorter is in KNOWN-ONLY mode.
-
-Files with unknown extensions in the source folder will be PERMANENTLY DELETED (a list is saved to reports/).
-
-Continue?')) return;
+      && !confirm('File Sorter is in KNOWN-ONLY mode.\n\nFiles with unknown extensions in the source folder will be PERMANENTLY DELETED (a list is saved to reports/).\n\nContinue?')) return;
   pipelineRunning = true;
   document.getElementById('btn-start').disabled = true;
   document.getElementById('btn-stop').disabled = false;
