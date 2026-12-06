@@ -26,6 +26,7 @@ Each `apps/` folder has a `README.txt` saying what goes in it:
 | RAR builds for Windows and DOS | RSR Scanner (capture + rebuild) | `apps/winrar_pack-4.20`, `apps/dosrar_pack`; use **RSR Scanner → Database → Import from folder…**, which names them for you |
 | DOSBox-X | runs the DOS RAR builds | `apps/dosbox-x` |
 | precomp | ZIP re-creation | `apps/zip_pack/precomp/windows` |
+| PKZIP 2.04g | old DOS zips (1996-2000 PC 0day floppies), under DOSBox | `apps/pkzip_dos/PKZ204G` |
 | rclone | RClone IA Uploader | `rclone/` |
 
 **RSR Scanner → Check packers** (or `python first_run.py`) shows what's present at any time.
