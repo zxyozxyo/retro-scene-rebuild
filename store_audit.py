@@ -30,9 +30,20 @@ RAR_FIRST = R.re.compile(r"(\.part0*1\.rar|\.rar)$", R.re.I)
 LATER_PART = R.re.compile(r"\.part(?!0*1\.)\d+\.rar$", R.re.I)
 
 
+def _is_rar(p: Path) -> bool:
+    try:
+        with open(p, "rb") as f:
+            return f.read(4) == b"Rar!"
+    except OSError:
+        return False
+
+
 def first_volumes(folder: Path):
+    if not folder.is_dir():
+        return []
     return [p for p in sorted(folder.rglob("*"))
-            if p.is_file() and RAR_FIRST.search(p.name)
+            if p.is_file() and (RAR_FIRST.search(p.name)
+                                or (p.name.lower().endswith(".001") and _is_rar(p)))
             and not LATER_PART.search(p.name)]
 
 
@@ -47,8 +58,16 @@ def unpack(folder: Path, dst: Path) -> list:
                 zf.extractall(dst / f"z{i}")
         except Exception as e:
             probs.append(f"{z.name}: {e}")
+    # zip>rar: each zip holds ONE volume, so the volumes land in different
+    # z<i> folders and unrar cannot follow the set. Gather them in one place
+    # (Soccer.Nation-RAZOR, SOCNAT.001-.0NN: "unrar exit 6").
+    vols = dst / "vols"
+    for p in sorted(dst.glob("z*/*")):
+        if p.is_file() and _is_rar(p):
+            vols.mkdir(exist_ok=True)
+            shutil.copy2(p, vols / p.name)
     # RAR sets: the release's own, and any the zips held (zip>rar)
-    for i, f in enumerate(first_volumes(folder) + first_volumes(dst)):
+    for i, f in enumerate(first_volumes(folder) + first_volumes(vols)):
         out = dst / f"r{i}"
         out.mkdir(exist_ok=True)
         r = subprocess.run([str(UNRAR), "x", "-y", "-idq", "-o+", str(f),

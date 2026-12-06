@@ -33,6 +33,8 @@ GROUPS = [
     ("DOS LHA 2.55e", "lha_dos/LHA255E", "LHA.EXE", True),
     ("Amiga LhA 2.15", "lha_amiga/LHA215", "lha_68k", True),
     ("Amiga LhA 1.38", "lha_amiga/LHA138", "LhA", True),
+    # 1996-2000 PC 0day floppy zips (made-by 2.0/MS-DOS, flags 0x6 = -es)
+    ("PKZIP 2.04g (old DOS zips, run under DOSBox)", "pkzip_dos/PKZ204G", "PKZIP.EXE", True),
     # Any version of these will do, so only their presence is checked.
     ("7-Zip (any version)", ".", "7z*.exe", False),
     ("UnRAR / Rar (any version)", ".", "[UR]*.exe", False),

@@ -2868,6 +2868,50 @@ def zip_tool_plans(app_dir: Path) -> list[tuple]:
                  lambda w, n, l=l, wr=wr: [str(wr), "a", "-afzip", f"-m{l}",
                                            "-ep", "-ibck", f"w{l}.zip", n],
                  f"w{l}.zip") for l in (3, 5, 1)]
+    out += dos_zip_plans(app_dir)
+    return out
+
+
+# DOS zippers, run under DOSBox: (folder under apps/, label prefix, switches).
+# The 1996-2000 PC 0day floppy zips are PKZIP 2.04g -- made-by "2.0 / MS-DOS"
+# and general-purpose flags 0x6 for -es, a combination only PKZIP writes. No
+# zlib setting and no modern zipper reproduces them and preflate gives up on
+# their already-compressed ACE/RAR volumes, so ~620 releases were carried
+# whole and kept off the website (2026-12-06). PKZIP 2.04g -es measured 19 of
+# 19 identical on CLS/DD/PARADIGM/TNT members.
+DOS_ZIPPERS = [
+    ("pkzip_dos/PKZ204G/PKZIP.EXE", "PKZIP 2.04g",
+     ("-es", "-en", "-ex", "-ef")),
+]
+
+
+def dos_zip_plans(app_dir: Path) -> list[tuple]:
+    """Plans for the DOS zippers in apps/. Their 4th field marks a DOS plan:
+    tool_zip_entry then hands the file over under an 8.3 name (the name never
+    changes the deflate stream) and the argv builder writes the batch file
+    and DOSBox config into the work folder."""
+    box = Path(app_dir) / "apps" / "dosbox" / "dosbox.exe"
+    if not box.is_file():
+        return []
+    out = []
+    for rel, label, opts in DOS_ZIPPERS:
+        exe = Path(app_dir) / "apps" / rel
+        if not exe.is_file():
+            continue
+        for o in opts:
+            def argv(w, n, o=o, exe=exe):
+                w = Path(w)
+                shutil.copy2(exe, w / "PKZIP.EXE")
+                (w / "GO.BAT").write_bytes(
+                    f"PKZIP.EXE {o} OUT.ZIP {n} > LOG.TXT\r\n".encode())
+                (w / "dosbox.conf").write_text(
+                    "[sdl]\noutput=texture\n[cpu]\ncore=dynamic\n"
+                    "cycles=fixed 5000000\n[autoexec]\n"
+                    f"mount c \"{w}\"\nc:\ncall GO.BAT\nexit\n",
+                    encoding="utf-8")
+                return [str(box), "-conf", str(w / "dosbox.conf"),
+                        "-noconsole"]
+            out.append((f"{label} {o}", argv, "OUT.ZIP", "dos"))
     return out
 
 
@@ -2876,19 +2920,23 @@ def tool_zip_entry(plan, data: bytes, name: str,
     """Zip one file with an external zipper: (method, packed bytes) of the
     entry it wrote. The method matters -- a zipper STORES what will not
     shrink, and that choice is part of what it produces."""
-    label, argv, outname = plan
+    label, argv, outname = plan[:3]
+    dos = len(plan) > 3 and plan[3] == "dos"
     work.mkdir(parents=True, exist_ok=True)
     for junk in work.iterdir():
         try:
             junk.unlink()
         except OSError:
             pass
-    safe = Path(name).name or "entry.bin"
+    safe = "F.DAT" if dos else (Path(name).name or "entry.bin")
     (work / safe).write_bytes(data)
     try:
-        subprocess.run(argv(work, safe), cwd=str(work),
+        env = dict(os.environ, SDL_VIDEODRIVER="dummy") if dos else None
+        subprocess.run(argv(work, safe), cwd=str(work), env=env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=600, **_no_window())
+                       # DOSBox at fixed cycles: ~1 s per MB measured
+                       timeout=max(600, len(data) // 100_000) if dos else 600,
+                       **_no_window())
     except Exception:
         return None
     made = work / outname
@@ -8127,6 +8175,19 @@ class RsrToolAPI:
                   f"({time.monotonic() - t0:,.0f}s total).", "dim")
         return None
 
+    def _try_dos_zippers(self, data: bytes, raw: bytes, name: str,
+                         work: Path) -> dict | None:
+        """Only the DOS zippers (a few DOSBox runs) -- for a group otherwise
+        sent straight to preflate."""
+        for plan in self._tool_zips():
+            if len(plan) > 3 and plan[3] == "dos":
+                if self._stop.is_set() or self._skip.is_set():
+                    return None
+                self._progress(f"{plan[0]} · {Path(name).name}")
+                if self._tool_stream(plan, data, name, work) == raw:
+                    return {"impl": "tool", "label": plan[0]}
+        return None
+
     def _entry_stream(self, data: bytes, recipe: dict, name: str,
                       work: Path) -> bytes | None:
         if recipe.get("impl") == "zlib":
@@ -8647,6 +8708,19 @@ class RsrToolAPI:
                 got["inner"] = True
                 inner_sets.append(got)
             self._tl.all_content = False
+            # The inner RAR's block headers, as a plain RAR capture keeps
+            # them. Without them a diff spread over many small volumes (40-100
+            # B of header fixes on each of 100+ floppy volumes) cannot be
+            # PROVEN to hold no file data, and the website withheld 114 PC
+            # 0day releases for nothing more (deltacheck, 2026-12-06).
+            if s.get("write_srr"):
+                try:
+                    srr = self._make_srr(inner, sets, work)
+                except Exception as e:
+                    srr = None
+                    self._log(f"  (no .srr for the inner RAR: {e})", "dim")
+                if srr:
+                    embedded["release.srr"] = srr
             return self._capture_zip(folder, store, s, rel, zips,
                                      nested={"sets": inner_sets,
                                              "embedded": embedded,
@@ -8685,6 +8759,8 @@ class RsrToolAPI:
         if note:
             manifest.update(note)
         embedded: dict[str, bytes] = dict(nested["embedded"]) if nested else {}
+        if "release.srr" in embedded:
+            manifest["srr"] = "release.srr"
         inner_names = {n.lower() for n in nested["names"]} if nested else set()
         cap = max(0, int(s.get("embed_max_mb", 16))) * 1024 * 1024
         budget = max(0, _num(s.get("budget_min"), 0, int))
@@ -8797,6 +8873,14 @@ class RsrToolAPI:
                         embedded[key] = rawe
                         rec["stored"] = key
                         rec["recipe"] = {"impl": "verbatim", "label": "carried"}
+                    elif prefer_pf and plain is not None and (
+                            r_dos := self._try_dos_zippers(
+                                plain, rawe, e["name"], work / "tool")):
+                        # Groups learned as "preflate only" before the DOS
+                        # zippers existed: those few runs come first.
+                        self._log(f"    ✓ {e['name']}: {r_dos['label']}", "ok")
+                        self._db_learn_zip(_release_group(rel), r_dos)
+                        rec["recipe"] = r_dos
                     elif prefer_pf:
                         self._log(f"    {e['name']}: no setting has ever "
                                   f"reproduced this group's streams — going "

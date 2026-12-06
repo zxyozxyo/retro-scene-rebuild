@@ -2358,6 +2358,18 @@
      "sha256": "a9333c4ea58a836259de7d23cb56b645ee56b7d04655e9e0da6b486f14de92c3"
     }
    ]
+  },
+  {
+   "title": "PKZIP 2.04g (old DOS zips, run under DOSBox)",
+   "dir": "pkzip_dos/PKZ204G",
+   "required": true,
+   "files": [
+    {
+     "name": "PKZIP.EXE",
+     "size": 42166,
+     "sha256": "900149dcbadcec47e4dd3ca658f1adaf10ae9548e469f372b2e3174b9696d2a5"
+    }
+   ]
   }
  ]
 }
