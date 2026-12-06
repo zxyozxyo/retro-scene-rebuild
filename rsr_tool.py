@@ -53,6 +53,8 @@ from datetime import datetime, timezone
 
 import webview
 
+import izdeflate                 # Info-ZIP-family deflate, fitted (PC 0day zips)
+
 # Serialises the on-disk log across capture threads (see _log_to_file).
 _LOG_LOCK = threading.Lock()
 
@@ -2963,6 +2965,9 @@ def deflate_with(data: bytes, recipe: dict) -> bytes | None:
         co = zlib.compressobj(int(recipe["level"]), zlib.DEFLATED, -15,
                               int(recipe["mem"]), int(recipe.get("strategy", 0)))
         return co.compress(data) + co.flush()
+    if recipe.get("impl") == "izdeflate":
+        p = recipe.get("params") or izdeflate.params_of_label(recipe.get("label", ""))
+        return izdeflate.encode(data, p)
     return None                                  # tool recipes: see _tool_stream
 
 
@@ -8090,7 +8095,7 @@ class RsrToolAPI:
         for r in hot:
             if self._stop.is_set() or self._skip.is_set():
                 return None
-            got = (deflate_with(data, r) if r.get("impl") == "zlib"
+            got = (deflate_with(data, r) if r.get("impl") in ("zlib", "izdeflate")
                    else self._entry_stream(data, r, name, work))
             if got == raw:
                 return dict(r)
@@ -8137,6 +8142,10 @@ class RsrToolAPI:
                   f"whole file ({time.monotonic() - t0:,.0f}s) — no match.",
                   "dim")
 
+        r_iz = self._fit_izdeflate(data, raw, name, deadline)
+        if r_iz:
+            return r_iz
+
         # The same pruning for the external zippers, which is where the time
         # actually goes: each one recompresses the entire rom.
         #
@@ -8179,10 +8188,37 @@ class RsrToolAPI:
                   f"({time.monotonic() - t0:,.0f}s total).", "dim")
         return None
 
+    # Members this big are not old group installers, and the fitter is pure
+    # Python: past this size it would cost minutes for no plausible answer.
+    IZ_FIT_MAX = 16 << 20
+
+    def _fit_izdeflate(self, data: bytes, raw: bytes, name: str,
+                       deadline=None) -> dict | None:
+        """The Info-ZIP-family settings behind this stream, fitted from its
+        own tokens (see izdeflate.fit) -- the old DOS/16-bit Info-ZIP builds
+        no zip.exe on hand reproduces. Seconds per member."""
+        if len(data) > self.IZ_FIT_MAX:
+            return None
+        self._progress(f"Info-ZIP fit · {Path(name).name}")
+        t = time.monotonic()
+        try:
+            r = izdeflate.fit(data, raw, deadline=deadline,
+                              stop=lambda: self._stop.is_set() or self._skip.is_set())
+        except Exception as e:                  # a fitter bug must not sink a capture
+            self._log(f"      Info-ZIP fit failed on {Path(name).name}: {e}", "dim")
+            return None
+        if r:
+            self._log(f"      Info-ZIP fit: {r['label']} "
+                      f"({time.monotonic() - t:,.1f}s)", "dim")
+        return r
+
     def _try_dos_zippers(self, data: bytes, raw: bytes, name: str,
                          work: Path) -> dict | None:
         """Only the DOS zippers (a few DOSBox runs) -- for a group otherwise
         sent straight to preflate."""
+        r_iz = self._fit_izdeflate(data, raw, name)
+        if r_iz:
+            return r_iz
         for plan in self._tool_zips():
             if len(plan) > 3 and plan[3] == "dos":
                 if self._stop.is_set() or self._skip.is_set():
@@ -8194,7 +8230,7 @@ class RsrToolAPI:
 
     def _entry_stream(self, data: bytes, recipe: dict, name: str,
                       work: Path) -> bytes | None:
-        if recipe.get("impl") == "zlib":
+        if recipe.get("impl") in ("zlib", "izdeflate"):
             return deflate_with(data, recipe)
         for plan in self._tool_zips():
             if plan[0] == recipe.get("label"):
@@ -19449,7 +19485,7 @@ class RsrToolAPI:
             for st in manifest.get("sets", []):
                 for f in st.get("files", []):
                     r = f.get("recipe") or {}
-                    if r.get("impl") in ("zlib", "tool"):
+                    if r.get("impl") in ("zlib", "tool", "izdeflate"):
                         self._db_learn_zip(grp, r)
                         n += 1
         if n:
