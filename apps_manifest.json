@@ -2370,6 +2370,18 @@
      "sha256": "900149dcbadcec47e4dd3ca658f1adaf10ae9548e469f372b2e3174b9696d2a5"
     }
    ]
+  },
+  {
+   "title": "PKZIP 2.50 (old DOS zips, run under DOSBox)",
+   "dir": "pkzip_dos/PKZ250",
+   "required": true,
+   "files": [
+    {
+     "name": "PKZIP.EXE",
+     "size": 50663,
+     "sha256": "57f271f44f032f4471710068dc083236799cea0cf21ac703c21e4096ff58b354"
+    }
+   ]
   }
  ]
 }

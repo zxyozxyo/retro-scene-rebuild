@@ -2882,6 +2882,10 @@ def zip_tool_plans(app_dir: Path) -> list[tuple]:
 DOS_ZIPPERS = [
     ("pkzip_dos/PKZ204G/PKZIP.EXE", "PKZIP 2.04g",
      ("-es", "-en", "-ex", "-ef")),
+    # 1999's last DOS PKZIP deflates differently: Galaga.WORKING.RIP-MYTH's
+    # ACE volume is 2.50 -es to the byte, 1,079 B off under 2.04g/e/c.
+    ("pkzip_dos/PKZ250/PKZIP.EXE", "PKZIP 2.50",
+     ("-es", "-en", "-ex", "-ef")),
 ]
 
 
@@ -20221,6 +20225,13 @@ class RsrToolAPI:
         without archives: its sidecars')."""
         vols = {v.get("sha256") for st in manifest.get("sets", [])
                 for v in st.get("volumes") or [] if isinstance(v, dict)}
+        # A ZIP/LHA set has no volume list: the archive's own hash is its
+        # identity. Without it a zip release fell back to its sidecars, and a
+        # re-capture that kept one more or one fewer sidecar was filed as a
+        # DIFFERENT release under its dated folder name (32_CARD_BRIDGE_V1.6
+        # -F4CG, 2026-12-06).
+        vols |= {st.get("sha256") for st in manifest.get("sets", [])
+                 if st.get("format") in ("ZIP", "LHA") and not st.get("volumes")}
         vols.discard(None)
         if vols:
             return frozenset(vols)
