@@ -17,13 +17,14 @@ identical. Results go to reports/store_audit_<date>.tsv, one line each.
 Reads the store, the index and the original folders; writes only the scratch
 folder (removed after each release unless --keep) and the report."""
 import argparse, json, os, random, shutil, sqlite3, subprocess, sys, tempfile
-import time, zipfile
+import struct, time, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import rsr_tool as R  # noqa: E402
+import oldzip  # noqa: E402
 
 UNRAR = HERE / "apps" / "UnRAR.exe"
 RAR_FIRST = R.re.compile(r"(\.part0*1\.rar|\.rar)$", R.re.I)
@@ -55,7 +56,23 @@ def unpack(folder: Path, dst: Path) -> list:
     for i, z in enumerate(zips):
         try:
             with zipfile.ZipFile(z) as zf:
-                zf.extractall(dst / f"z{i}")
+                for info in zf.infolist():
+                    if info.compress_type not in (1, 6):
+                        zf.extract(info, dst / f"z{i}")
+                        continue
+                    # Shrink / Implode (1990s zips): zipfile cannot read
+                    # them; oldzip can, checked against the member's CRC.
+                    rel = Path(*[p for p in Path(info.filename.replace("\\", "/")).parts
+                                 if p not in ("..", "/", "\\") and ":" not in p])
+                    out = dst / f"z{i}" / rel
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with open(z, "rb") as fh:
+                        fh.seek(info.header_offset + 26)
+                        n, m = struct.unpack("<HH", fh.read(4))
+                        fh.seek(info.header_offset + 30 + n + m)
+                        packed = fh.read(info.compress_size)
+                    out.write_bytes(oldzip.decompress(info.compress_type, packed,
+                                                      info.file_size, info.CRC))
         except Exception as e:
             probs.append(f"{z.name}: {e}")
     # zip>rar: each zip holds ONE volume, so the volumes land in different

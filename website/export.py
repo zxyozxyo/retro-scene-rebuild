@@ -25,6 +25,9 @@ import argparse, hashlib, json, os, re, sqlite3, sys, zipfile, zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import oldzip                     # PKZIP 1.x Shrink / Implode, to judge carried nfo/diz
+
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "rsr_index.db"
 SIDECAR_TEXT = {".nfo", ".diz", ".sfv", ".txt", ".md5", ".sha1", ".url", ".log",
@@ -77,7 +80,7 @@ DELTA_CLEAR = _load_delta_clear()
 def withheld_reasons(z: zipfile.ZipFile, man: dict, rsr_sha256: str | None = None) -> list:
     """Why this .rsr can't be published; [] when every entry passes."""
     names = {i.filename: i for i in z.infolist()}
-    refs, methods = {}, {}
+    refs, methods, crcs = {}, {}, {}
     for c in man.get("sidecars", []):
         if c.get("stored"):
             refs[c["stored"]] = ("sidecar", c["name"], c.get("size") or 0)
@@ -87,6 +90,7 @@ def withheld_reasons(z: zipfile.ZipFile, man: dict, rsr_sha256: str | None = Non
                 refs[f["stored"]] = ("inner", f["name"], f.get("size") or 0)
                 if f.get("method") is not None:
                     methods[f["stored"]] = f["method"]
+                crcs[f["stored"]] = f.get("crc32")
     why = set()
     if any((s.get("recipe") or {}).get("label") == "carried" for s in man.get("sets", [])):
         why.add("archive carried whole")
@@ -143,6 +147,13 @@ def withheld_reasons(z: zipfile.ZipFile, man: dict, rsr_sha256: str | None = Non
             try:
                 head = zlib.decompressobj(-15).decompress(z.read(n), 1 << 20)
             except zlib.error:
+                head = b"\x00" * 64
+        elif methods.get(n) in (1, 6):
+            # a 1990s zip's nfo / diz, Shrunk or Imploded by PKZIP 1.x or an
+            # early Info-ZIP: judge it by what it unpacks to, like a deflated one.
+            try:
+                head = oldzip.decompress(methods[n], z.read(n), size, crcs.get(n))[:1 << 20]
+            except (ValueError, IndexError, KeyError):
                 head = b"\x00" * 64
         if where == "sidecar":
             if ext in SIDECAR_TEXT and is_text(head):

@@ -8852,18 +8852,22 @@ class RsrToolAPI:
                 # (Old_Towers_v1.1_NES-MiRAGE: the rom is method 14, LZMA).
                 odd = sorted({e["method"] for e in ents
                               if e["method"] not in (0, 8)})
+                why_odd = ""
                 if odd:
-                    why = (f"member(s) use zip method "
-                           f"{', '.join(map(str, odd))} ("
-                           + ", ".join(_ZIP_METHOD_NAME.get(m, "unknown")
-                                       for m in odd)
-                           + "), not deflate")
-                    if self._zip_carry(zp, zi_no, raw, ents, embedded,
-                                       manifest, why, cap):
-                        self._log(f"    {zp.name}: {why} — carried whole.",
-                                  "dim")
-                        continue
-                    return {"ok": False, "error": f"{zp.name}: {why}"}
+                    why_odd = (f"member(s) use zip method "
+                               f"{', '.join(map(str, odd))} ("
+                               + ", ".join(_ZIP_METHOD_NAME.get(m, "unknown")
+                                           for m in odd)
+                               + "), not deflate")
+                    # Only THOSE members are carried as they are; the rest go
+                    # through the sweep as usual. Carrying the whole zip took
+                    # its deflated installer and DLLs with it, and a 1990s zip
+                    # whose only Shrunk/Imploded member is the nfo was then
+                    # kept off the website for binaries a recipe makes
+                    # (BattleZone_v1.01_Patch_Cracked-CLS, BombGolf-IND,
+                    # Burnout_Video_Addon-DD, 2026-12-06).
+                    self._log(f"    {why_odd}; carrying those as they are.",
+                              "dim")
                 files = []
                 streams = {}
                 ok = True
@@ -8904,7 +8908,16 @@ class RsrToolAPI:
                             plain = None
                         if plain is not None:
                             rec["sha256"] = _sha256(plain)
-                    if e["method"] == 0 and big:
+                    if e["method"] not in (0, 8):
+                        # Shrink / Implode / LZMA...: nothing here makes these
+                        # streams, so the member is carried exactly.
+                        rec["source"] = "extra"
+                        rec.pop("sha256", None)
+                        key = f"zips/{zi_no}/{len(files)}.def"
+                        embedded[key] = rawe
+                        rec["stored"] = key
+                        rec["recipe"] = {"impl": "verbatim", "label": "carried"}
+                    elif e["method"] == 0 and big:
                         rec["recipe"] = {"impl": "stored", "label": "stored"}
                     elif not big:
                         # Small enough to carry the stream itself: exact by
@@ -8974,6 +8987,14 @@ class RsrToolAPI:
                         pass
                     files.append(rec)
                     streams[e["data_offset"]] = rawe
+                if not ok and odd:
+                    # preflate cuts every member's expanded bytes out of its
+                    # output, and a Shrunk/Imploded member has none it can
+                    # read: back to carrying the archive whole.
+                    if self._zip_carry(zp, zi_no, raw, ents, embedded,
+                                       manifest, why_odd, cap):
+                        continue
+                    return {"ok": False, "error": f"{zp.name}: {why_odd}"}
                 if not ok:
                     # No setting reproduces the stream — so stop guessing which
                     # zipper wrote it and read the parameters out of the stream.
